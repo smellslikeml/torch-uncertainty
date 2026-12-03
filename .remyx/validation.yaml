@@ -1,6 +1,6 @@
 question:
   kind: capability
-  ask: "Is the branch's SuperpixelMix port equivalent to the official Superpixel-Mix transform (same mixed images and same mixed integer label maps on identical inputs, matched parameters), with RNG-stream divergence separated from mixing-math divergence by a forced-selection arm?"
+  ask: "Is the branch's SuperpixelMix port equivalent to the official Superpixel-Mix transform (same mixed images and same mixed integer label maps on identical inputs, matched parameters), with RNG-stream divergence separated from run-to-run nondeterminism by a repeat arm, measured on a structured batch where SLIC actually produces ~100+ superpixels per image?"
 benchmarks:
   - name: superpixelmix-parity
     suite:
@@ -15,31 +15,31 @@ benchmarks:
         direction: min
         threshold: 1.0e-05
         bar: goal
-        reads_as: "Free-RNG arm: largest |mixed image ours − official| over the 49,152 image elements; >1e-5 (~40x float32 noise floor) means the selections diverged."
+        reads_as: "Free-RNG arm: largest |mixed image ours − official| over the image elements (port seeded with torch.manual_seed(42), official driven by a shared torch Generator(42) stream); >1e-5 (~40x float32 noise floor) means the selections or mixing diverged."
       - name: forced_selection_max_abs_diff_image
         role: guardrail
         direction: min
         threshold: 1.0e-05
         bar: goal
-        reads_as: "Forced-selection arm (both selections pinned to the first ceil(prop*L) labels, no RNG): >1e-5 isolates a real mixing-math port bug."
+        reads_as: "Repeat arm (both sides re-run under identical seeding; the port's selection draw cannot be pinned from outside since the pinned numpy surface has no numpy.random): >1e-5 means either side is nondeterministic run-to-run, which would invalidate the parity comparison."
       - name: max_abs_diff_mask
         role: guardrail
         direction: min
         threshold: 0
         bar: sanity
-        reads_as: "Free-RNG arm: largest |diff| on the 16,384 integer mask elements (exact); nonzero means different superpixels were selected."
+        reads_as: "Free-RNG arm: largest |diff| on the integer mask elements (exact); nonzero means different superpixels were selected."
       - name: forced_selection_max_abs_diff_mask
         role: guardrail
         direction: min
         threshold: 0
         bar: sanity
-        reads_as: "Forced-selection arm: exact integer mask diff; must be 0 or the identical selection was not actually identical."
+        reads_as: "Repeat arm: exact integer mask diff across re-runs on both sides; must be 0 or the measurement is not reproducible."
       - name: forced_selection_inputs_equal
         role: diagnostic
         direction: max
         threshold: 1
         bar: sanity
-        reads_as: "1 when the printed forced label subsets and each side's SLIC segments hashes match, verifying identical inputs to the mixing step."
+        reads_as: "1 when each side's SLIC segments hashes are stable across recomputation, verifying identical inputs to the mixing step."
       - name: params_mapping_reported
         role: diagnostic
         direction: max
@@ -52,6 +52,12 @@ benchmarks:
         threshold: 1
         bar: sanity
         reads_as: "1 when the vendored official-source provenance (repo giannifranchi/deeplabv3-superpixelmix, branch main, inline vendored copy) was recorded deterministically — no live API call."
+      - name: structured_batch_min_labels
+        role: diagnostic
+        direction: max
+        threshold: 10
+        bar: sanity
+        reads_as: "Minimum per-image SLIC label count L_i over the structured images; the script exits nonzero before measuring if any L_i < 10 (degenerate-superpixel guard)."
     policy:
       guardrail_veto: true
 compute:
@@ -59,51 +65,59 @@ compute:
 loop:
   max_iterations: 8
   fix_code: true
+variants:
+  smoke:
+    env:
+      REMYX_SMOKE: "1"
 held_constant:
-  - "torch.manual_seed(42) before each transform; the same seed-42 synthetic batch reused for BOTH arms (4 images (3,64,64) float in [0,1] and 4 integer masks (4,64,64) from seeded torch.rand/torch.randint)"
-  - "all array math in torch — the pinned numpy==2.5.5 surface exports only `version`, so the script calls no numpy module-level symbol (np.asarray/roll/unique/ones/isin/where/stack/float32/random are all replaced by torch equivalents)"
-  - "free-RNG arm pins selection streams deterministically: the port side via default_rng monkeypatched on the REAL numpy.random module (fetched from sys.modules/importlib — never replaced with a shim, never probed with hasattr) to a fresh _ShimRNG(42) torch-generator per call, original restored afterwards; the official side via a single shared torch.Generator(42) stream across images (substituting the legacy np.random.seed(42) MT19937 stream, which the pinned surface forbids calling)"
-  - "forced-selection arm: both implementations' selection draws pinned to the same deterministic subset — the first ceil(prop*L) SLIC labels by value, identity permutation, no RNG at all"
+  - "torch.manual_seed(42) before each port call; the same seed-42 structured batch reused for BOTH arms: 4 images (3,64,64) float in [0,1] built from fixed-seed quadrant/blob color patterns (base quadrant colors separated by O(1) in at least one channel, blobs added on top) plus sigma=0.02 Gaussian perturbation clamped to [0,1], and integer masks (N,64,64) from seeded torch.randint"
+  - "per-image SLIC label counts L_i are printed before any measurement; if any L_i < 10 the script exits nonzero rather than measuring (user guidance — the old torch.rand white-noise batch returned 1 segment and never exercised real superpixels)"
+  - "all array math in torch — the pinned numpy==2.5.5 surface exports only `version`, so the script calls no numpy module-level symbol and never imports or patches numpy.random (np.asarray/roll/unique/ones/isin/where/stack/float32/random are all replaced by torch equivalents)"
+  - "free-RNG arm: port side invoked directly with torch.manual_seed(42) (no monkeypatching of any third-party module — numpy.random does not exist in the pinned surface and cannot be pinned); official side driven by a single shared torch Generator(42) stream across images (substituting the legacy np.random.seed(42) MT19937 stream, which the pinned surface forbids calling)"
+  - "repeat arm: both implementations re-run from scratch under identical seeding; a nonzero diff on either side flags run-to-run nondeterminism (this arm replaces the former forced-selection arm, whose port-side pinning relied on monkeypatching numpy.random.default_rng, an API absent from the pinned surface)"
   - "matched parameters at OUR defaults: n_segments=200, compactness=10.0, prop=0.3 (official run at our defaults per user instruction)"
   - "scikit-image version printed; channel_axis=-1 requires >=0.19"
   - "src-layout import path: sys.path.insert(0, os.path.join(REPO, 'src')) — the package lives at REPO/src/torch_uncertainty, not at the repo root — and torch_uncertainty.__file__ printed right after import so the log shows which copy was measured"
   - "import failure hard-fails: a failed import of torch_uncertainty.transforms.SuperpixelMix exits nonzero with the ImportError text — never a PORT_AVAILABLE=False zeroed-metrics exit 0 (baseline: none, so no fallback arm is provisioned)"
   - "vendored official transform is an inline copy pinned to repo + branch main — no network call, no invented commit SHA"
 avoid:
-  - "calling numpy module-level symbols (np.asarray, np.roll, np.unique, np.ones, np.isin, np.where, np.stack, np.float32, np.random.*) — the pinned numpy surface exports only `version`; numpy.random is touched solely to pin and restore default_rng on the real module obtained via sys.modules/importlib, with no hasattr/getattr probing and no ModuleType shim"
+  - "pure torch.rand white-noise images as the batch — SLIC returns a single segment on them, so the mixing comparison never exercises real superpixels; the batch is structured (quadrant/blob patterns + sigma=0.02 noise) and gated on min L_i >= 10"
+  - "calling numpy module-level symbols (np.asarray, np.roll, np.unique, np.ones, np.isin, np.where, np.stack, np.float32, np.random.*) — the pinned numpy surface exports only `version`; numpy.random is never imported, patched, probed, or replaced"
+  - "monkeypatching numpy.random.default_rng to pin the port's selection draw (including via sys.modules shims or hasattr/getattr probing) — that API does not exist in the pinned surface; the port is invoked directly under torch.manual_seed(42) instead"
   - "swallowing SLIC/import failures behind try/except that prints zeroed diffs during the measurement — a load failure must crash nonzero"
-  - "reimplementing the port's logic inline; the eval imports torch_uncertainty.transforms.SuperpixelMix and calls forward() directly, with only the selection draw pinned"
+  - "reimplementing the port's logic inline; the eval imports torch_uncertainty.transforms.SuperpixelMix and calls forward() directly (the gate's standalone SLIC call is bookkeeping, not the measurement)"
   - "live API calls (e.g. resolving the upstream repo's moving HEAD SHA at run time) — provenance is recorded deterministically from the inline vendored copy"
-  - "replacing sys.modules['numpy.random'] with a bare ModuleType shim — the prime RecursionError suspect; the real module is fetched and default_rng patched/restored in place"
   - "wall-clock timing — this is a determinism/parity check, not a performance claim"
   - "claiming any mIoU/pixAcc conclusion from this check"
 report:
-  headline: "Port parity against the vendored official transform, with free-RNG and forced-selection arms separating RNG-stream divergence from mixing-math divergence."
+  headline: "Port parity against the vendored official transform on a structured batch where SLIC yields real superpixels, with a free-RNG arm against a torch Generator(42) stream and a repeat arm guarding run-to-run determinism."
   findings:
     - "{max_abs_diff_image} free-RNG max elementwise image difference vs the 1e-5 bar (~40x the ~2.4e-7 float32 mix noise floor)"
-    - "{forced_selection_max_abs_diff_image} forced-selection max elementwise image difference vs the same 1e-5 bar — selection held identical, so only the mixing math can differ"
+    - "{forced_selection_max_abs_diff_image} repeat-arm max elementwise image difference across identically-seeded re-runs of both sides vs the same 1e-5 bar — nonzero means nondeterminism, not a port bug per se"
     - "{max_abs_diff_mask} free-RNG max mask difference (exact; 0 means identical selected superpixels)"
-    - "{forced_selection_max_abs_diff_mask} forced-selection max mask difference (exact; expected 0)"
-    - "{forced_selection_inputs_equal} documents whether the printed forced label subsets and SLIC segments hashes matched across sides"
+    - "{forced_selection_max_abs_diff_mask} repeat-arm exact integer mask diff across re-runs (exact; expected 0)"
+    - "{forced_selection_inputs_equal} documents whether each side's SLIC segments hashes matched across recomputation"
+    - "{structured_batch_min_labels} is the minimum per-image SLIC label count on the structured batch; below 10 the run exits nonzero before measuring"
     - "{params_mapping_reported} documents whether the parameter mapping and vendored provenance were recorded"
     - "{official_commit_recorded} records whether the vendored official-source provenance (repo + branch) was recorded"
   establishes:
-    - "If {forced_selection_inputs_equal} == 1 and {forced_selection_max_abs_diff_image} <= 1e-5 and {forced_selection_max_abs_diff_mask} == 0, the mixing math of the port matches the official transform on identical inputs"
-    - "If additionally {max_abs_diff_image} <= 1e-5 and {max_abs_diff_mask} == 0, the free-RNG streams also agree on this protocol"
+    - "If {forced_selection_inputs_equal} == 1 and {forced_selection_max_abs_diff_image} <= 1e-5 and {forced_selection_max_abs_diff_mask} == 0, both sides are deterministic run-to-run, so the parity comparison is reproducible"
+    - "If additionally {max_abs_diff_image} <= 1e-5 and {max_abs_diff_mask} == 0, the port's selections and mixing math match the official transform on this protocol"
+    - "{structured_batch_min_labels} >= 10 confirms the measurement ran on inputs where superpixels actually exist, so the comparison is not vacuous"
   does_not_establish:
     - "Any BMVC accuracy/robustness claim (mIoU, pixAcc on Cityscapes/VOC) — those require training runs in the repo's experiments harness"
-    - "The max(1, int(L*prop)) guard from bdae7343: with L~200 SLIC labels on 64x64 the guard is a no-op, so this check cannot distinguish head c304cd09 from bdae7343"
-    - "That the port's PCG64 and the official legacy MT19937 streams are aligned — the pinned numpy surface forbids calling np.random.*, so both free-arm streams are torch Generator(42) streams (port: fresh per image; official: shared across images); free-RNG divergence is therefore expected and informative, not a defect"
+    - "The max(1, int(L*prop)) guard from bdae7343: with L >= 10 SLIC labels on 64x64 the guard is a no-op, so this check cannot distinguish head c304cd09 from bdae7343"
+    - "That the port's internal RNG stream and the official legacy MT19937 stream are aligned — the pinned numpy surface forbids calling np.random.*, so the official side's stream is a torch Generator(42) and the port side is seeded only via torch.manual_seed(42); stream divergence is informative, not a defect"
   not_measured:
     - "mIoU / pixAcc after training"
     - "throughput or training cost"
-  caveat: "Free-RNG nonzero + forced-selection ~0 means selection-stream divergence only — recorded as a finding for the maintainer conversation; forced-selection nonzero means a real mixing-math port bug that blocks filing. The pinned numpy surface exports only `version`, so the legacy np.random.seed(42) MT19937 stream named in the user guidance is substituted by a torch Generator(42) stream on the official side, and all mixing math is torch — this substitution is the one deliberate deviation from the named protocol. numpy.random is only touched to pin/restore default_rng on the real module (fetched via sys.modules/importlib, no shim replacement, no probing), the RecursionError suspect."
+  caveat: "Nonzero free-RNG diff with a clean repeat arm means selection-stream divergence only — recorded as a finding for the maintainer conversation. The pinned numpy surface exports only `version`, so the legacy np.random.seed(42) MT19937 stream named in the user guidance is substituted by a torch Generator(42) stream on the official side, all mixing math is torch, and the port is invoked directly under torch.manual_seed(42) with no monkeypatching — this substitution is the one deliberate deviation from the named protocol. The forced-selection arm of the original design relied on monkeypatching numpy.random.default_rng, which does not exist in the pinned surface; it is replaced by a repeat (determinism) arm, since the port's selection draw can no longer be pinned from outside. The L_i < 10 gate exits nonzero before any measurement per explicit user guidance; with the pinned structured batch it is deterministic and expected to pass."
   next: "Run the repo's own segmentation training harness (experiments/*/main.py with SuperpixelMix enabled) and compare mIoU/pixAcc against the published Superpixel-Mix rows."
 provenance:
   max_abs_diff_image: "user_guidance"
-  forced_selection_max_abs_diff_image: "user_guidance (forced-selection arm, same ≤ 1e-5 bar)"
-  forced_selection_max_abs_diff_mask: "user_guidance (forced-selection arm, mask counterpart)"
-  forced_selection_inputs_equal: "user_guidance (print forced label subset and each side's SLIC segments hash)"
+  structured_batch_min_labels: "user_guidance"
+  forced_selection_max_abs_diff_image: "user_guidance (forced-selection bar, re-instrumented as a repeat arm because the pinned numpy surface has no numpy.random to pin)"
   max_abs_diff_mask: "user_guidance"
-  params_mapping_reported: "user_guidance"
-  official_commit_recorded: "user_guidance (record the vendored official-source provenance — repo giannifranchi/deeplabv3-superpixelmix, branch main — deterministically, no live API call)"
+  forced_selection_max_abs_diff_mask: "user_guidance"
+  held_constant: "user_guidance (structured batch with quadrant/blob patterns + mild Gaussian noise; per-image L_i gate at 10) and repo protocol docs experiments/classification/cifar10/readme.md"
+  suite: "synthesized"
