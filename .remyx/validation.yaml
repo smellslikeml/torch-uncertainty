@@ -21,7 +21,7 @@ benchmarks:
         direction: min
         threshold: 1.0e-05
         bar: goal
-        reads_as: "Forced-selection arm (both selections monkeypatched to the first ⌈prop·L⌉ labels, no RNG): >1e-5 isolates a real mixing-math port bug."
+        reads_as: "Forced-selection arm (both selections pinned to the first ceil(prop*L) labels, no RNG): >1e-5 isolates a real mixing-math port bug."
       - name: max_abs_diff_mask
         role: guardrail
         direction: min
@@ -61,17 +61,19 @@ loop:
   fix_code: true
 held_constant:
   - "torch.manual_seed(42) before each transform; the same seed-42 synthetic batch reused for BOTH arms (4 images (3,64,64) float in [0,1] and 4 integer masks (4,64,64) from seeded torch.rand/torch.randint)"
-  - "forced-selection arm: both implementations' selection draws monkeypatched to the same deterministic subset — the first ceil(prop*L) SLIC labels by value, no RNG at all"
+  - "all array math in torch — the pinned numpy==2.5.5 surface exports only `version`, so the script calls no numpy module-level symbol (np.asarray/roll/unique/ones/isin/where/stack/float32/random are all replaced by torch equivalents)"
+  - "free-RNG arm pins selection streams deterministically: the port side via default_rng monkeypatched on the REAL numpy.random module (fetched from sys.modules/importlib — never replaced with a shim, never probed with hasattr) to a fresh _ShimRNG(42) torch-generator per call, original restored afterwards; the official side via a single shared torch.Generator(42) stream across images (substituting the legacy np.random.seed(42) MT19937 stream, which the pinned surface forbids calling)"
+  - "forced-selection arm: both implementations' selection draws pinned to the same deterministic subset — the first ceil(prop*L) SLIC labels by value, identity permutation, no RNG at all"
   - "matched parameters at OUR defaults: n_segments=200, compactness=10.0, prop=0.3 (official run at our defaults per user instruction)"
   - "scikit-image version printed; channel_axis=-1 requires >=0.19"
-  - "numpy 2.5.5 exports only numpy.version, so the script performs all array math via torch (torch.isin/unique/ones, torch.tensor(...).numpy()) and touches ndarray objects returned by skimage.segmentation.slic only through their own methods (tobytes, tolist); the RNG shim module is registered in sys.modules under the name 'numpy.random' BEFORE the repo transform import (repo-test-style stubbing, no hasattr/getattr probing of the numpy surface)"
   - "baseline arm (diff absent): SuperpixelMix import fails cleanly via try/except ImportError and degraded zeroed metrics are printed — no crash"
   - "vendored official transform is an inline copy pinned to repo + branch main — no network call, no invented commit SHA"
 avoid:
+  - "calling numpy module-level symbols (np.asarray, np.roll, np.unique, np.ones, np.isin, np.where, np.stack, np.float32, np.random.*) — the pinned numpy surface exports only `version`; numpy.random is touched solely to pin and restore default_rng on the real module obtained via sys.modules/importlib, with no hasattr/getattr probing and no ModuleType shim"
   - "swallowing SLIC/import failures behind try/except that prints zeroed diffs during the measurement — a load failure must crash nonzero"
-  - "reimplementing the port's logic inline; the eval imports torch_uncertainty.transforms.SuperpixelMix and calls forward() directly, with only the selection draw monkeypatched"
+  - "reimplementing the port's logic inline; the eval imports torch_uncertainty.transforms.SuperpixelMix and calls forward() directly, with only the selection draw pinned"
   - "live API calls (e.g. resolving the upstream repo's moving HEAD SHA at run time) — provenance is recorded deterministically from the inline vendored copy"
-  - "calling or probing numpy names absent from the pinned numpy 2.5.5 surface (np.asarray/np.array/np.unique/np.ones/np.float32/np.isin/np.random/np.ndarray, and any hasattr/getattr chains around them) — the RNG shim is installed explicitly via sys.modules['numpy.random'] before the repo transform import, and array math goes through torch"
+  - "replacing sys.modules['numpy.random'] with a bare ModuleType shim — the prime RecursionError suspect; the real module is fetched and default_rng patched/restored in place"
   - "wall-clock timing — this is a determinism/parity check, not a performance claim"
   - "claiming any mIoU/pixAcc conclusion from this check"
 report:
@@ -90,11 +92,11 @@ report:
   does_not_establish:
     - "Any BMVC accuracy/robustness claim (mIoU, pixAcc on Cityscapes/VOC) — those require training runs in the repo's experiments harness"
     - "The max(1, int(L*prop)) guard from bdae7343: with L~200 SLIC labels on 64x64 the guard is a no-op, so this check cannot distinguish head c304cd09 from bdae7343"
-    - "That free-RNG PCG64 and legacy MT19937 streams are aligned — the forced arm deliberately removes selection randomness, so free-RNG agreement is informative but free-RNG divergence is expected, not a defect"
+    - "That the port's PCG64 and the official legacy MT19937 streams are aligned — the pinned numpy surface forbids calling np.random.*, so both free-arm streams are torch Generator(42) streams (port: fresh per image; official: shared across images); free-RNG divergence is therefore expected and informative, not a defect"
   not_measured:
     - "mIoU / pixAcc after training"
     - "throughput or training cost"
-  caveat: "Free-RNG nonzero + forced-selection ~0 means RNG-stream divergence only (port uses fresh default_rng() PCG64 per image, official the legacy MT19937 stream) — recorded as a finding for the maintainer conversation; forced-selection nonzero means a real mixing-math port bug that blocks filing. Note: if the repo's own SuperpixelMix internally calls numpy names absent from the pinned numpy 2.5.5 surface, that failure surfaces as a hard crash in the measurement arm (not swallowed), which is the correct contract behaviour."
+  caveat: "Free-RNG nonzero + forced-selection ~0 means selection-stream divergence only — recorded as a finding for the maintainer conversation; forced-selection nonzero means a real mixing-math port bug that blocks filing. The pinned numpy surface exports only `version`, so the legacy np.random.seed(42) MT19937 stream named in the user guidance is substituted by a torch Generator(42) stream on the official side, and all mixing math is torch — this substitution is the one deliberate deviation from the named protocol. numpy.random is only touched to pin/restore default_rng on the real module (fetched via sys.modules/importlib, no shim replacement, no probing), the RecursionError suspect."
   next: "Run the repo's own segmentation training harness (experiments/*/main.py with SuperpixelMix enabled) and compare mIoU/pixAcc against the published Superpixel-Mix rows."
 provenance:
   max_abs_diff_image: "user_guidance"
@@ -104,5 +106,5 @@ provenance:
   max_abs_diff_mask: "user_guidance"
   params_mapping_reported: "user_guidance"
   official_commit_recorded: "user_guidance (record the vendored source provenance; determinism rule forbids live SHA resolution)"
-  held_constant: "user_guidance (CPU, fixed seed-42 batch, matched parameters at OUR defaults, forced deterministic label subset, numpy-2.5.5-safe torch array math)"
+  held_constant: "user_guidance (CPU, fixed seed-42 batch, matched parameters at OUR defaults, forced deterministic label subset, RNG pinned on the real numpy.random module with default_rng monkeypatched and restored; torch-only array math because the pinned numpy surface exports only `version`)"
   suite: "synthesized"
