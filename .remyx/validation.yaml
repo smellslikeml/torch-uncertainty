@@ -1,0 +1,78 @@
+question:
+  kind: capability
+  ask: "Is the branch's SuperpixelMix port equivalent to the official Superpixel-Mix transform (same mixed images and same mixed integer label maps on identical inputs, matched parameters and RNG)?"
+benchmarks:
+  - name: superpixelmix-parity
+    suite:
+      notebook:
+        path: "eval/eval_superpixelmix_parity.ipynb"
+        packages: [numpy, scikit-image]
+    scorer: max_abs_diff_image
+    baseline: none
+    metrics:
+      - name: max_abs_diff_image
+        role: target
+        direction: min
+        threshold: 1.0e-05
+        bar: goal
+        reads_as: "Largest elementwise |mixed image ours − official| over the 49,152 image elements; >1e-5 (~40x float32 noise floor) means the masks diverged."
+      - name: max_abs_diff_mask
+        role: guardrail
+        direction: min
+        threshold: 0
+        bar: sanity
+        reads_as: "Largest elementwise |diff| on the 16,384 mixed mask elements (integer masks, exact comparison); any nonzero value means different superpixels were selected."
+      - name: params_mapping_reported
+        role: diagnostic
+        direction: max
+        threshold: 1
+        bar: sanity
+        reads_as: "1 when the parameter mapping (ours n_segments/compactness/prop -> official num_segments/prop) and the vendored SHA are printed before the JSON line."
+      - name: official_commit_recorded
+        role: diagnostic
+        direction: max
+        threshold: 1
+        bar: sanity
+        reads_as: "1 when the vendored official-repo commit SHA was resolved and recorded (prints 0 if the SHA could not be pinned)."
+    policy:
+      guardrail_veto: true
+compute:
+  tier: cpu
+loop:
+  max_iterations: 8
+  fix_code: true
+held_constant:
+  - "torch.manual_seed(42) before each transform; deterministic numpy.random shim (stdlib random.Random, since numpy 2.5.5 exports no numpy.random) installed before the transforms run, reseeded at 42 for each arm — both transforms' internal numpy RNG calls resolve to it"
+  - "matched parameters at OUR defaults: n_segments=200, compactness=10.0, prop=0.3 (official run at our defaults per user instruction)"
+  - "same synthetic batch: 4 images (3,64,64) float in [0,1] and 4 integer masks (4,64,64), built once per run from seeded torch.rand/torch.randint"
+  - "scikit-image version printed; channel_axis=-1 requires >=0.19"
+  - "baseline arm (diff absent): SuperpixelMix import fails cleanly via try/except ImportError and degraded zeroed metrics are printed — no crash"
+avoid:
+  - "swallowing SLIC/import failures behind try/except that prints zeroed diffs during the measurement — a load failure must crash nonzero"
+  - "reimplementing the port's logic inline; the eval imports torch_uncertainty.transforms.SuperpixelMix and calls forward() directly"
+  - "wall-clock timing — this is a determinism/parity check, not a performance claim"
+  - "claiming any mIoU/pixAcc conclusion from this check"
+report:
+  headline: "Port parity measured against the vendored official transform; any nonzero mask diff is reported as a divergence finding, not a crash."
+  findings:
+    - "{max_abs_diff_image} max elementwise image difference vs the 1e-5 bar (~40x the ~2.4e-7 float32 mix noise floor)"
+    - "{max_abs_diff_mask} max elementwise mask difference (exact comparison; 0 means identical selected superpixels)"
+    - "{params_mapping_reported} documents whether the parameter mapping and vendored SHA were recorded"
+    - "{official_commit_recorded} records whether the official-repo commit SHA was resolved"
+  establishes:
+    - "If {max_abs_diff_image} <= 1e-5 and {max_abs_diff_mask} == 0, the port reproduces the official transform's mixed images and label maps bit-close on this protocol"
+  does_not_establish:
+    - "Any BMVC accuracy/robustness claim (mIoU, pixAcc on Cityscapes/VOC) — those require training runs in the repo's experiments harness"
+    - "The max(1, int(L*prop)) guard from bdae7343: with L~200 SLIC labels on 64x64 the guard is a no-op, so this check cannot distinguish head c304cd09 from bdae7343"
+  not_measured:
+    - "mIoU / pixAcc after training"
+    - "throughput or training cost"
+  caveat: "The official transform's RNG and parameter surface differ from the port's (fresh default_rng() per image vs the legacy global stream); both are pinned here via a deterministic numpy.random shim (numpy 2.5.5 exports no numpy.random of its own) reseeded at 42 for each arm, so the permutation streams can still differ, making a nonzero diff a legitimate 'port diverges' finding rather than a broken run."
+  next: "Run the repo's own segmentation training harness (experiments/*/main.py with SuperpixelMix enabled) and compare mIoU/pixAcc against the published Superpixel-Mix rows."
+provenance:
+  max_abs_diff_image: "user_guidance"
+  max_abs_diff_mask: "user_guidance"
+  params_mapping_reported: "user_guidance"
+  official_commit_recorded: "user_guidance (record the vendored commit SHA)"
+  held_constant: "user_guidance (CPU, fixed seed, matched parameters, OUR defaults, same RNG handling)"
+  suite: "synthesized"
